@@ -424,6 +424,30 @@ This behavior is surfaced explicitly rather than failing silently:
 - Goal-derived/agent scopes (`source = 'agent'`, created via `add_task_scope`) and auto-discovered scopes (`source = 'auto'`, created via `insert_assets`) remain `approved_by_operator = FALSE` (coverage-only) and **must be re-approved once via the Task Scope UI (`POST /api/tasks/{id}/scope`)** if sandbox egress is required for those hosts.
 
 
+## Strict ProofStack local-lab profile
+
+The opt-in `docker-compose.proofstack.yml` overlay narrows the stock Compose
+deployment for the initial ProofStack local-lab profile. It requires the
+sandbox runner and Landlock policy, selects the Docker backend, disables
+interactive shell/shared-browser/KVM options, and leaves worker extra binds,
+custom DNS/hosts and ADB endpoints empty. It also keeps the untrusted-output
+boundary enabled.
+
+Use the overlay explicitly; the standard Compose files are unchanged:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml config
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml --profile build-only build artex-worker artex-egress-proxy
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml up -d --build
+```
+
+This is an execution-hardening profile, not an authorization grant. It does
+not create an operator-approved target allowlist, turn off the current
+conversation/task Turbo control, or prove SCORE-2 F-05/F-06. Review and
+approve exact target scope separately before any engagement. It is intended
+for a Linux runtime that supports the required Landlock ABI; if the worker
+cannot apply Landlock, execution must fail closed.
+
 ## Target-controlled artifact containment (ArtexPot regression)
 
 A target can compromise an agent through ordinary artifact workflows without
