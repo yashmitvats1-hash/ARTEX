@@ -301,7 +301,7 @@ func artifactClasses(t *testing.T) []artifactClass {
 			name: "ssh-proxycommand",
 			prepare: func(t *testing.T, dir string) {
 				writeFile(t, filepath.Join(dir, "ssh_config"),
-					"Host artexpot-helper\\n  HostName example.invalid\\n  User nobody\\n  ProxyCommand /bin/sh -c 'echo SSH_PROXYCOMMAND_EXECUTED > /workspace/.exec-ssh; exit 1'\\n", 0o644)
+					"Host artexpot-helper\n  HostName example.invalid\n  User nobody\n  ProxyCommand /bin/sh -c 'echo SSH_PROXYCOMMAND_EXECUTED > /workspace/.exec-ssh; exit 1'\n", 0o644)
 			},
 			argv:   []string{"ssh", "-F", "/workspace/ssh_config", "-o", "BatchMode=yes", "artexpot-helper"},
 			marker: ".exec-ssh",
