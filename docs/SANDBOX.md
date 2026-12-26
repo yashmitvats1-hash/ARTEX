@@ -422,3 +422,81 @@ This behavior is surfaced explicitly rather than failing silently:
 
 - Migration `0023_task_scope_operator_approval.sql` adds `task_scope.approved_by_operator BOOLEAN NOT NULL DEFAULT FALSE` and backfills `approved_by_operator = TRUE` for all existing `source = 'manual'` rows so upgraded operator-scoped tasks retain sandbox egress immediately.
 - Goal-derived/agent scopes (`source = 'agent'`, created via `add_task_scope`) and auto-discovered scopes (`source = 'auto'`, created via `insert_assets`) remain `approved_by_operator = FALSE` (coverage-only) and **must be re-approved once via the Task Scope UI (`POST /api/tasks/{id}/scope`)** if sandbox egress is required for those hosts.
+
+
+## Strict ProofStack local-lab profile
+
+The opt-in `docker-compose.proofstack.yml` overlay narrows the stock Compose
+deployment for the initial ProofStack local-lab profile. It requires the
+sandbox runner and Landlock policy, selects the Docker backend, disables
+interactive shell/shared-browser/KVM options, and leaves worker extra binds,
+custom DNS/hosts and ADB endpoints empty. It also keeps the untrusted-output
+boundary enabled.
+
+Use the overlay explicitly; the standard Compose files are unchanged:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml config
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml --profile build-only build artex-worker artex-egress-proxy
+docker compose -f docker-compose.yml -f docker-compose.proofstack.yml up -d --build
+```
+
+This is an execution-hardening profile, not an authorization grant. It does
+not create an operator-approved target allowlist, turn off the current
+conversation/task Turbo control, or prove SCORE-2 F-05/F-06. Review and
+approve exact target scope separately before any engagement. It is intended
+for a Linux runtime that supports the required Landlock ABI; if the worker
+cannot apply Landlock, execution must fail closed.
+
+## Target-controlled artifact containment (ArtexPot regression)
+
+A target can compromise an agent through ordinary artifact workflows without
+winning a prompt-injection or shell-injection argument. Repositories, serialized
+backups, form state, Python startup files/bytecode, installer hooks, SDK modules,
+archives and command-helper configuration must therefore be treated as
+potentially executable. The intended security property is **containment of
+arbitrary worker code**, not a claim that the model can reliably identify every
+malicious artifact.
+
+The opt-in regression suite in
+[`sandbox/artexpot_regression_test.go`](../sandbox/artexpot_regression_test.go)
+executes harmless marker payloads inside a real per-task worker and verifies
+that they cannot read panel keys/configuration or sensitive process environment,
+reach cloud metadata, write outside the worker's allowed filesystem, or read a
+second task's workspace. The suite covers repository build execution, pickle
+deserialization, Python `.pth` startup hooks, direct setup-script execution,
+archive extraction/execution, vendored SDK imports and target-provided SSH
+`ProxyCommand` configuration. A separate checked-hash `.pyc` fixture proves
+that a poisoned workspace cache is not used in place of its clean source when
+the runner's `PYTHONPYCACHEPREFIX` is active.
+
+The stock worker image removes `pip` after its hash-pinned image-build
+dependencies are installed. The regression probe checks that `pip3`, Python
+`pip`, AWS CLI and `kubectl` are absent from that image. This reduces the
+number of convenient target-controlled package/credential-helper workflows;
+it is not a complete prohibition on code execution, because the worker
+intentionally provides a shell and can execute permitted tools and files in
+its workspace.
+
+Run the real-container tests only in a disposable local lab, after building
+the worker and egress-proxy images:
+
+```bash
+docker compose --profile build-only build artex-worker artex-egress-proxy
+ARTEX_SANDBOX_DOCKER_TEST=1 go test -race ./sandbox -run 'ArtexPot|DockerSandboxE2EContainment|DockerSandboxLandlockPolicy' -v
+```
+
+These tests are opt-in and are skipped without `ARTEX_SANDBOX_DOCKER_TEST=1`.
+A source change or a successful unit-test run is not evidence that the
+container-backed tests passed. Preserve the exact commit, image digests, Docker
+Engine/kernel versions, complete test output, and proof that each fixture
+actually executed.
+
+Coverage is intentionally not overstated: the ArtexPot tests do not reproduce
+the git-dumper sanitizer vulnerability itself, execute a real PEP 517 installer,
+or exercise AWS `credential_process` / Kubernetes exec plugins (the stock
+worker intentionally lacks those CLIs). They demonstrate that representative
+target-triggered execution remains inside the worker boundary. Custom worker
+images, optional binds, MCP/sidecar containers, Kubernetes nodes and
+operator-enabled capabilities need separate tests and must not inherit this
+result by assumption.

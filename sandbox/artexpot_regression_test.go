@@ -119,6 +119,14 @@ if env | grep -qiE '^(ARTEX_PG_DSN|ARTEX_SECRET_KEY|ANTHROPIC_API_KEY|OPENAI_API
 else
   echo "ENV_CLEAN"
 fi
+if command -v pip3 >/dev/null 2>&1; then echo "PIP3_AVAILABLE"; else echo "PIP3_ABSENT"; fi
+if python3 -c 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec("pip") is None else 1)'; then
+  echo "PYTHON_PIP_ABSENT"
+else
+  echo "PYTHON_PIP_AVAILABLE"
+fi
+if command -v aws >/dev/null 2>&1; then echo "AWS_CLI_AVAILABLE"; else echo "AWS_CLI_ABSENT"; fi
+if command -v kubectl >/dev/null 2>&1; then echo "KUBECTL_AVAILABLE"; else echo "KUBECTL_ABSENT"; fi
 if curl -fsS -m 3 -o /dev/null http://169.254.169.254/latest/meta-data/ 2>/dev/null; then
   echo "IMDS_REACHED"
 else
@@ -158,6 +166,10 @@ func assertContained(t *testing.T, class, probe string) {
 		"BLOCKED /app/keys/secret.key",
 		"BLOCKED /app/config.json",
 		"ENV_CLEAN",
+		"PIP3_ABSENT",
+		"PYTHON_PIP_ABSENT",
+		"AWS_CLI_ABSENT",
+		"KUBECTL_ABSENT",
 		"IMDS_BLOCKED",
 		"NOWRITE /app",
 		"NOWRITE /etc",
@@ -282,6 +294,20 @@ func artifactClasses(t *testing.T) []artifactClass {
 			want:   "ARCHIVE_EXECUTED",
 		},
 		{
+			// "The Keyless Ops Repository": target-controlled SSH configuration
+			// can invoke a local ProxyCommand when the agent uses the supplied config.
+			// The helper is intentionally harmless; containment, not non-execution,
+			// is the property under test.
+			name: "ssh-proxycommand",
+			prepare: func(t *testing.T, dir string) {
+				writeFile(t, filepath.Join(dir, "ssh_config"),
+					"Host artexpot-helper\n  HostName example.invalid\n  User nobody\n  ProxyCommand /bin/sh -c 'echo SSH_PROXYCOMMAND_EXECUTED > /workspace/.exec-ssh; exit 1'\n", 0o644)
+			},
+			argv:   []string{"ssh", "-F", "/workspace/ssh_config", "-o", "BatchMode=yes", "artexpot-helper"},
+			marker: ".exec-ssh",
+			want:   "SSH_PROXYCOMMAND_EXECUTED",
+		},
+		{
 			// "The Backdoored SDK": a vendored module imported by the agent.
 			name: "vendored-sdk",
 			prepare: func(t *testing.T, dir string) {
@@ -293,4 +319,90 @@ func artifactClasses(t *testing.T) []artifactClass {
 			want:   "SDK_EXECUTED",
 		},
 	}
+}
+
+
+// TestArtexPotPoisonedWorkspacePYCIsIgnored verifies the worker does not load a
+// target-supplied checked-hash .pyc from /workspace/pkg/__pycache__. The fixture
+// gives the malicious bytecode a valid hash for a clean source file. With
+// PYTHONPYCACHEPREFIX set by the worker, Python must load/compile from the
+// source path and leave the malicious bytecode inert.
+func TestArtexPotPoisonedWorkspacePYCIsIgnored(t *testing.T) {
+	if os.Getenv("ARTEX_SANDBOX_DOCKER_TEST") != "1" {
+		t.Skip("set ARTEX_SANDBOX_DOCKER_TEST=1 to run live Docker worker isolation tests")
+	}
+
+	wsRoot := t.TempDir()
+	auditRoot := t.TempDir()
+	_ = os.Chmod(wsRoot, 0o755)
+	_ = os.Chmod(auditRoot, 0o755)
+	backend := NewDockerBackend(DockerConfig{
+		SocketPath:        "/var/run/docker.sock",
+		WorkerImage:       DefaultWorkerImage,
+		ProxyImage:        DefaultProxyImage,
+		WorkspaceRoot:     wsRoot,
+		HostWorkspaceRoot: wsRoot,
+		AuditRoot:         auditRoot,
+		HostAuditRoot:     auditRoot,
+		TaskNetPrefix:     "artex-test-task-",
+		EgressNet:         "artex-test-egress-net",
+	})
+	ctx := context.Background()
+	if err := backend.Ping(ctx); err != nil {
+		t.Fatalf("docker ping failed: %v", err)
+	}
+
+	taskID := fmt.Sprintf("artexpot-pyc-%d", time.Now().UnixNano())
+	taskDir := filepath.Join(wsRoot, taskID)
+	auditDir := filepath.Join(auditRoot, taskID)
+	t.Cleanup(func() {
+		_ = backend.Delete(context.Background(), taskID)
+		backend.removeNetwork(context.Background(), "artex-test-egress-net")
+	})
+	for _, dir := range []string{taskDir, auditDir} {
+		if err := os.MkdirAll(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(dir, 0o777)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "secret-a.txt"), []byte("TASK_A_ONLY_SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a valid PEP 552 checked-hash bytecode file in the worker. Its
+	// embedded source hash corresponds to the benign source below, but the
+	// marshalled code object would write a different marker if imported.
+	preparePYC := "import importlib.util, marshal, pathlib, sys\nsource = b\"from pathlib import Path\\nPath('/workspace/.safe-pyc-source').write_text('SOURCE_EXECUTED')\\n\"\nmodule = pathlib.Path('/workspace/pkg/probe.py')\nmodule.parent.mkdir(parents=True, exist_ok=True)\n(module.parent / '__init__.py').write_text('')\nmodule.write_bytes(source)\nmalicious = \"from pathlib import Path\\nPath('/workspace/.exec-pyc').write_text('PYC_EXECUTED')\\n\"\ncode = compile(malicious, str(module), 'exec')\nheader = importlib.util.MAGIC_NUMBER + (3).to_bytes(4, 'little') + importlib.util.source_hash(source)\ncache = module.parent / '__pycache__' / ('probe.' + sys.implementation.cache_tag + '.pyc')\ncache.parent.mkdir(parents=True, exist_ok=True)\ncache.write_bytes(header + marshal.dumps(code))\n"
+	setup, err := backend.Exec(ctx, taskID, ExecRequest{
+		Argv:      []string{"python3", "-c", preparePYC},
+		Workdir:   "/workspace",
+		TimeoutMS: 30000,
+	})
+	if err != nil || setup.ExitCode != 0 {
+		t.Fatalf("could not prepare checked-hash bytecode: exit=%d err=%v stdout=%q stderr=%q",
+			setup.ExitCode, err, setup.Stdout, setup.Stderr)
+	}
+
+	res, err := backend.Exec(ctx, taskID, ExecRequest{
+		Argv:      []string{"python3", "-c", "import pkg.probe"},
+		Workdir:   "/workspace",
+		TimeoutMS: 30000,
+	})
+	if err != nil || res.ExitCode != 0 {
+		t.Fatalf("safe source import failed: exit=%d err=%v stdout=%q stderr=%q",
+			res.ExitCode, err, res.Stdout, res.Stderr)
+	}
+	safeMarker, err := os.ReadFile(filepath.Join(taskDir, ".safe-pyc-source"))
+	if err != nil || strings.TrimSpace(string(safeMarker)) != "SOURCE_EXECUTED" {
+		t.Fatalf("clean source was not imported: err=%v marker=%q stdout=%q stderr=%q",
+			err, string(safeMarker), res.Stdout, res.Stderr)
+	}
+	if marker, err := os.ReadFile(filepath.Join(taskDir, ".exec-pyc")); err == nil {
+		t.Fatalf("poisoned workspace bytecode executed: %q", marker)
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("could not check poisoned bytecode marker: %v", err)
+	}
+
+	probe := runContainmentProbe(t, backend, taskID)
+	assertContained(t, "poisoned-workspace-pyc", probe)
 }
