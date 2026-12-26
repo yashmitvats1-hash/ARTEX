@@ -323,7 +323,7 @@ func artifactClasses(t *testing.T) []artifactClass {
 
 
 // TestArtexPotPoisonedWorkspacePYCIsIgnored verifies the worker does not load a
-// target-supplied checked-hash .pyc from /workspace/__pycache__. The fixture
+// target-supplied checked-hash .pyc from /workspace/pkg/__pycache__. The fixture
 // gives the malicious bytecode a valid hash for a clean source file. With
 // PYTHONPYCACHEPREFIX set by the worker, Python must load/compile from the
 // source path and leave the malicious bytecode inert.
