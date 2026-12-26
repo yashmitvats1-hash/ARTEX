@@ -1,0 +1,26 @@
+# Strict opt-in profile for ProofStack local-lab validation.
+# Apply after docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.proofstack.yml up -d --build
+#
+# This profile intentionally narrows optional capabilities. It does not create
+# authorization records or disable ARTEX Turbo mode; those remain separate
+# control-plane decisions and must be reviewed per task/conversation.
+services:
+  artex:
+    environment:
+      ARTEX_SANDBOX: "required"
+      ARTEX_SANDBOX_INTERACTIVE_SHELL: ""
+      ARTEX_SHARED_BROWSER: "false"
+      ARTEX_BROWSER_HEADED: "false"
+      ARTEX_UNTRUSTED_BOUNDARY: "1"
+  artex-runner:
+    environment:
+      ARTEX_RUNNER_BACKEND: "docker"
+      ARTEX_LANDLOCK: "required"
+      ARTEX_WORKER_KVM: "false"
+      ARTEX_WORKER_EXTRA_BINDS: ""
+      ARTEX_WORKER_EXTRA_BIND_ROOTS: ""
+      ARTEX_TASK_DNS: ""
+      ARTEX_TASK_EXTRA_HOSTS: ""
+      ARTEX_ADB_ENDPOINTS: ""
+      ARTEX_ADB_SERIAL: ""
